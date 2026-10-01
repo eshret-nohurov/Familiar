@@ -8,7 +8,7 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
-                Image(systemName: "wand.and.stars")
+                Image(systemName: state.menuBarSymbol)
                     .font(.system(size: 26))
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 2) {
@@ -23,6 +23,23 @@ struct SettingsView: View {
             Toggle("Включить Familiar", isOn: $state.isEnabled)
             Toggle("Запускать при входе в систему", isOn: $state.launchAtLogin)
 
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Значок в строке меню").font(.callout)
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 6), count: 8), spacing: 6) {
+                    ForEach(AppState.menuBarSymbols, id: \.self) { symbol in
+                        Button { state.menuBarSymbol = symbol } label: {
+                            Image(systemName: symbol)
+                                .frame(width: 32, height: 26)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(
+                                    state.menuBarSymbol == symbol ? Color.accentColor.opacity(0.25) : .clear))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(symbol)
+                    }
+                }
+            }
+
             Divider()
 
             // Горячая клавиша для переключения профилей Safari по кругу.
@@ -35,6 +52,25 @@ struct SettingsView: View {
                 Spacer()
                 HotKeyRecorder(combo: $state.profileHotKey)
             }
+
+            Divider()
+
+            Toggle("Прятать значки в строке меню", isOn: $state.hidesMenuBarIcons)
+                // Выключить можно всегда — даже если модуль здесь не работает.
+                .disabled(!MenuBarHider.canHide && !state.hidesMenuBarIcons)
+            if !MenuBarHider.isAvailable {
+                Text("Не поддерживается этой версией macOS")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if !MenuBarHider.isInstalledInApplications {
+                Text("Работает, только когда Familiar лежит в папке «Программы» (/Applications)")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if state.hidesMenuBarIcons {
+                MenuBarHiderSection(hider: state.menuBarHider,
+                                    placements: $state.menuBarPlacements,
+                                    hotKey: $state.panelHotKey)
+            }
+
+            Divider()
 
             // Статус разрешения Accessibility
             HStack(spacing: 8) {
@@ -53,7 +89,7 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 380)
+        .frame(width: 420)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshTrust()
         }
@@ -61,6 +97,92 @@ struct SettingsView: View {
 
     private func refreshTrust() {
         trusted = state.guardService.isTrusted
+    }
+}
+
+/// Настройки скрытия значков: место каждого приложения и хоткей, как в Bartender.
+private struct MenuBarHiderSection: View {
+    @ObservedObject var hider: MenuBarHider
+    @Binding var placements: [String: MenuBarHider.Placement]
+    @Binding var hotKey: HotKey.Combo?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("«В панели» — появляются по клику на значок Familiar, «Скрыто» — не показываются. Прячется приложение целиком. Пока что-то спрятано, «Сейчас играет» не видно, а вместо системных индикаторов камеры и микрофона Familiar показывает свои точки. Меню Familiar — правым кликом.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if hider.apps.isEmpty {
+                Text("Приложений со значками не найдено (для поиска нужен «Универсальный доступ»)")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(hider.apps) { app in row(app) }
+                    }
+                }
+                .frame(height: min(CGFloat(hider.apps.count) * 28, 250))
+            }
+
+            Button("Обновить список") { hider.refreshApps() }
+
+            if !MenuBarCurtain.hasPermission {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("Разрешите «Запись экрана» — тогда при клике по часам значки не будут мелькать")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Открыть…") {
+                        CGRequestScreenCaptureAccess()
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Показать значки «в панели»").font(.callout)
+                    Text("То же, что клик по значку Familiar")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                HotKeyRecorder(combo: $hotKey)
+            }
+        }
+        .onAppear { hider.refreshApps() }
+    }
+
+    private func row(_ app: MenuBarHider.App) -> some View {
+        HStack(spacing: 8) {
+            Image(nsImage: app.icon ?? NSImage(systemSymbolName: "app", accessibilityDescription: nil) ?? NSImage())
+                .resizable()
+                .frame(width: 18, height: 18)
+            Text(app.name).lineLimit(1)
+            if app.staysHidden {
+                Text("не из /Applications — будет скрыто")
+                    .font(.caption).foregroundStyle(.orange)
+                    .help("macOS 27 при скрытии пускает в строку меню только приложения из /Applications")
+            } else if !app.isRunning {
+                Text("не запущено").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Picker("", selection: placement(for: app.bundleID)) {
+                Text("Видно").tag(MenuBarHider.Placement.visible)
+                Text("В панели").tag(MenuBarHider.Placement.panel)
+                Text("Скрыто").tag(MenuBarHider.Placement.hidden)
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 110)
+        }
+    }
+
+    /// «Видно» — отсутствие записи: так список не копит приложения, которые ничего не прячут.
+    private func placement(for bundleID: String) -> Binding<MenuBarHider.Placement> {
+        Binding(
+            get: { placements[bundleID] ?? .visible },
+            set: { placements[bundleID] = $0 == .visible ? nil : $0 })
     }
 }
 

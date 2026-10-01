@@ -4,9 +4,10 @@ import Combine
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private var statusMenu: NSMenu!
     private var settingsWindow: NSWindow?
     private let state = AppState.shared
-    private var cancellable: AnyCancellable?
+    private var cancellables = Set<AnyCancellable>()
 
     private var statusInfoItem: NSMenuItem!
     private var enabledItem: NSMenuItem!
@@ -19,15 +20,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.startMonitoring()
 
         // Иконка в строке меню отражает реальный статус (вкл + права).
-        cancellable = state.$isActive
+        state.$isActive
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateIcon() }
+            .store(in: &cancellables)
+
+        state.$menuBarSymbol
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateIcon() }
+            .store(in: &cancellables)
+
+        // Со скрытием значков левый клик раскрывает их, а меню уходит на правый клик.
+        state.$hidesMenuBarIcons
+            .receive(on: RunLoop.main)
+            .sink { [weak self] hides in
+                guard let self else { return }
+                self.statusItem.menu = hides ? nil : self.statusMenu
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Повторный запуск (Spotlight, Finder) открывает настройки — путь к ним без значка.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return false
+    }
+
+    /// Режим экзамена снимается и сам со смертью процесса, но при обычном выходе — явно.
+    func applicationWillTerminate(_ notification: Notification) {
+        state.menuBarHider.setEnabled(false)
     }
 
     // MARK: - Иконка в строке меню
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            // Действие приходит, только пока у значка нет своего меню (скрытие значков включено).
+            button.target = self
+            button.action = #selector(statusItemClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         updateIcon()
 
         let menu = NSMenu()
@@ -53,13 +86,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quit = menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
 
-        statusItem.menu = menu
+        statusMenu = menu
+    }
+
+    @objc private func statusItemClicked() {
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        // Раскрывать нечего (или модуль здесь не работает) — левый клик открывает меню.
+        if wantsMenu || !state.menuBarHider.isEnabled || !state.menuBarHider.hasPanelApps {
+            showMenu()
+        } else {
+            state.menuBarHider.toggleReveal()
+        }
+    }
+
+    /// Меню по требованию: временно вешаем его на значок и «нажимаем» значок.
+    private func showMenu() {
+        statusItem.menu = statusMenu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
     }
 
     private func updateIcon() {
         guard let button = statusItem.button else { return }
         let active = state.isActive
-        let symbol = "wand.and.stars"
+        let symbol = state.menuBarSymbol
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Familiar")
         image?.isTemplate = true
         button.image = image

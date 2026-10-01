@@ -1,20 +1,32 @@
 #!/bin/bash
-# Пересобирает Familiar.app (Release, ad-hoc) и упаковывает в dist/Familiar.dmg.
+# Пересобирает Familiar.app (Release) и упаковывает в dist/Familiar.dmg.
 # Требует: xcodegen (brew install xcodegen), Xcode.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="build/Build/Products/Release/Familiar.app"
+# .noindex — Spotlight не индексирует: иначе собранная копия видна рядом с установленной.
+APP="build.noindex/Build/Products/Release/Familiar.app"
 STAGE="dist/stage"
+
+# Постоянная подпись личным сертификатом: TCC привязывает права (Accessibility,
+# Автоматизация) к сертификату, а не к хэшу — они переживают пересборку. Без
+# сертификата (чистый клон) — ad-hoc, и права слетают после каждой сборки.
+CERT="Familiar Local Signing"
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$CERT\""; then
+  IDENTITY="$CERT"
+else
+  IDENTITY="-"
+fi
 
 echo "▸ Генерация проекта…"
 xcodegen generate >/dev/null
 
-echo "▸ Сборка Release (ad-hoc подпись)…"
-rm -rf build
+echo "▸ Сборка Release (подпись: $IDENTITY)…"
+rm -rf build.noindex
 xcodebuild -project Familiar.xcodeproj -scheme Familiar -configuration Release \
-  -derivedDataPath build \
-  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=YES CODE_SIGNING_ALLOWED=YES \
+  -derivedDataPath build.noindex \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" OTHER_CODE_SIGN_FLAGS="--timestamp=none" \
+  CODE_SIGNING_REQUIRED=YES CODE_SIGNING_ALLOWED=YES \
   build >/dev/null
 
 echo "▸ Упаковка .dmg…"

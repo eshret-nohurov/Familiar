@@ -3,6 +3,7 @@
 
 # Xcode и сборка
 build/
+build.noindex/
 DerivedData/
 dist/
 *.dmg
