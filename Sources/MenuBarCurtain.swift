@@ -12,6 +12,10 @@ import ScreenCaptureKit
 /// Окно — на уровне `.popUpMenu`: на 25 (`.statusBar`) строка меню macOS 27 рисуется
 /// поверх, на 101 — нет, в том числе пока значки перестраиваются. Снимки —
 /// ScreenCaptureKit, нужно право «Запись экрана»; без него занавеса нет, значки мелькают.
+///
+/// Снимаем не по таймеру (это ~1% процессора постоянно), а по требованию: заранее —
+/// когда курсор пришёл в строку меню (`prefetch`), и в крайнем случае — прямо перед
+/// снятием ограничения (`ensureFresh`, +~0.2 с к открытию панели).
 final class MenuBarCurtain {
     private struct Snapshot {
         let image: CGImage
@@ -27,34 +31,42 @@ final class MenuBarCurtain {
 
     private var snapshots: [CGDirectDisplayID: Snapshot] = [:]
     private var panels: [NSPanel] = []
-    private var refreshTimer: Timer?
-    private var activationObserver: NSObjectProtocol?
     private var hideWorkItem: DispatchWorkItem?
+    private var isRunning = false
     private var isCapturing = false
-    private static let maxAge: TimeInterval = 6
+    private var captureWaiters: [() -> Void] = []
+    /// Снимок старше — уже не годится для стоп-кадра (на нём устаревшие меню/значки).
+    private static let maxAge: TimeInterval = 5
 
     var isShown: Bool { !panels.isEmpty }
 
-    func start() {
-        guard refreshTimer == nil else { return }
-        refresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            // Даём новому приложению дорисовать свои меню.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.refresh() }
-        }
-    }
+    func start() { isRunning = true }
 
     func stop() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        activationObserver.map(NSWorkspace.shared.notificationCenter.removeObserver)
-        activationObserver = nil
+        isRunning = false
         hideWorkItem?.cancel()
         removePanels()
         snapshots = [:]
+    }
+
+    /// Снять заранее, если снимок устарел (курсор пришёл в строку меню).
+    func prefetch() {
+        guard !isFresh else { return }
+        refresh()
+    }
+
+    /// Убедиться, что есть свежий снимок, и продолжить (сразу или после снимка).
+    func ensureFresh(_ then: @escaping () -> Void) {
+        guard isRunning, Self.hasPermission, !isFresh else { then(); return }
+        captureWaiters.append(then)
+        refresh()
+    }
+
+    private var isFresh: Bool {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return !snapshots.isEmpty && snapshots.values.allSatisfy {
+            Date().timeIntervalSince($0.takenAt) < Self.maxAge - 1 && $0.frontApp == front
+        }
     }
 
     /// Положить стоп-кадр поверх строки меню на каждом экране, где есть свежий снимок.
@@ -93,7 +105,7 @@ final class MenuBarCurtain {
 
     private func refresh() {
         // Пока висит стоп-кадр, снимать нечего: в кадр попал бы он сам.
-        guard panels.isEmpty, !isCapturing, Self.hasPermission else { return }
+        guard isRunning, panels.isEmpty, !isCapturing, Self.hasPermission else { finishWaiters(); return }
         let regions = NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, NSRect, CGFloat)? in
             guard let id = screen.displayID else { return nil }
             let height = Self.menuBarHeight(screen)
@@ -103,14 +115,41 @@ final class MenuBarCurtain {
             return frame.width > 0 ? (id, frame, screen.backingScaleFactor) : nil
         }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard #available(macOS 14.0, *) else { return }   // SCScreenshotManager — с 14
+        guard #available(macOS 14.0, *) else { finishWaiters(); return }   // SCScreenshotManager — с 14
         isCapturing = true
         Task { @MainActor [weak self] in
             let result = await Self.capture(regions, front: front)
             guard let self else { return }
             self.isCapturing = false
-            if self.refreshTimer != nil { self.snapshots = result }   // остановили, пока снимали
+            if self.isRunning { self.snapshots = result }   // остановили, пока снимали
+            self.finishWaiters()
         }
+    }
+
+    private func finishWaiters() {
+        let waiters = captureWaiters
+        captureWaiters = []
+        waiters.forEach { $0() }
+    }
+
+    /// Снимок всей строки меню экрана мимо собственного стоп-кадра — для картинок значков.
+    @available(macOS 14.0, *)
+    @MainActor
+    func captureBar(on screen: NSScreen) async -> (image: CGImage, frame: NSRect)? {
+        guard Self.hasPermission, let id = screen.displayID else { return nil }
+        let own = Set(panels.map { CGWindowID($0.windowNumber) })
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              let display = content.displays.first(where: { $0.displayID == id }) else { return nil }
+        let height = Self.menuBarHeight(screen)
+        let config = SCStreamConfiguration()
+        config.sourceRect = CGRect(x: 0, y: 0, width: screen.frame.width, height: height)
+        config.width = Int(screen.frame.width * screen.backingScaleFactor)
+        config.height = Int(height * screen.backingScaleFactor)
+        config.showsCursor = false
+        let filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { own.contains($0.windowID) })
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        else { return nil }
+        return (image, NSRect(x: screen.frame.minX, y: screen.frame.maxY - height, width: screen.frame.width, height: height))
     }
 
     @available(macOS 14.0, *)

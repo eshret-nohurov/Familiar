@@ -108,7 +108,7 @@ private struct MenuBarHiderSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("«В панели» — появляются по клику на значок Familiar, «Скрыто» — не показываются. Прячется приложение целиком. Пока что-то спрятано, «Сейчас играет» не видно, а вместо системных индикаторов камеры и микрофона Familiar показывает свои точки. Меню Familiar — правым кликом.")
+            Text("«В панели» — в отдельной панели по клику на значок Familiar, «Скрыто» — не показываются. Прячется приложение целиком. Пока что-то спрятано, «Сейчас играет» не видно, а вместо системных индикаторов камеры и микрофона Familiar показывает свои точки. Меню Familiar — правым кликом.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -142,7 +142,7 @@ private struct MenuBarHiderSection: View {
 
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Показать значки «в панели»").font(.callout)
+                    Text("Открыть панель").font(.callout)
                     Text("То же, что клик по значку Familiar")
                         .font(.caption).foregroundStyle(.secondary)
                 }

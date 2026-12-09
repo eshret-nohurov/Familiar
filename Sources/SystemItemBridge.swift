@@ -12,7 +12,9 @@ import Carbon.HIToolbox   // kVK_Escape
 ///
 /// Event tap живёт на главном run loop, как и в `TabGuard`; нужен Accessibility.
 final class SystemItemBridge {
-    /// Снять ограничение / вернуть его (делает MenuBarHider).
+    /// Подготовиться (свежий снимок для стоп-кадра) и продолжить; затем снять ограничение /
+    /// вернуть его. Всё это делает MenuBarHider.
+    var prepare: ((@escaping () -> Void) -> Void)?
     var lift: (() -> Void)?
     var restore: (() -> Void)?
 
@@ -32,7 +34,7 @@ final class SystemItemBridge {
     /// при стоп-кадре ограничение снимается на 30 мс позже (см. MenuBarHider.suspend).
     private static let liftDelay: TimeInterval = 0.15
     /// Повторённые нами клики помечены — их tap пропускает.
-    private static let replayMarker: Int64 = 0x4641_4D49   // 'FAMI'
+    static let replayMarker: Int64 = 0x4641_4D49   // 'FAMI'
 
     var isRunning: Bool { tap != nil }
 
@@ -55,8 +57,9 @@ final class SystemItemBridge {
         self.tap = tap
         runLoopSource = source
         refreshFrames()
-        // Значки сдвигаются (раскрыли «панель», сменилась ширина часов) — кэш держим свежим.
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        // Основное обновление — по наведению курсора на строку меню (MenuBarHider); это
+        // страховка на случай, если раскладка поменялась без участия курсора.
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refreshFrames()
         }
     }
@@ -77,13 +80,21 @@ final class SystemItemBridge {
         swallowNextMouseUp = false
     }
 
-    /// Пересчитать рамки (в фоне: AX-запросы к MenuBarAgent).
-    func refreshFrames() {
+    /// Пересчитать рамки (в фоне: AX-запросы к MenuBarAgent). Пока строка меню
+    /// перестраивается, часов в дереве может на миг не оказаться — такой скан не берём
+    /// (иначе клики по часам перестали бы перехватываться) и повторяем чуть позже.
+    func refreshFrames(retries: Int = 3) {
         scanQueue.async { [weak self] in
             let frames = SystemUI.scanItems()
             DispatchQueue.main.async {
-                self?.deadFrames = frames.dead
-                self?.anchorFrames = frames.anchors
+                guard let self, self.tap != nil else { return }
+                guard !frames.anchors.isEmpty else {
+                    guard retries > 0 else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refreshFrames(retries: retries - 1) }
+                    return
+                }
+                self.deadFrames = frames.dead
+                self.anchorFrames = frames.anchors
             }
         }
     }
@@ -130,6 +141,11 @@ final class SystemItemBridge {
     }
 
     private func bridgeClick(at point: CGPoint) {
+        guard let prepare else { replayClick(at: point); return }
+        prepare { [weak self] in self?.replayClick(at: point) }
+    }
+
+    private func replayClick(at point: CGPoint) {
         lift?()
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.liftDelay) { [weak self] in
             guard let self, self.isBridging else { return }
@@ -155,7 +171,8 @@ final class SystemItemBridge {
             }
             self.isBridging = false
             self.restore?()
-            self.refreshFrames()
+            // Значки возвращаются в прежние места после анимации — тогда и пересчитываем.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.refreshFrames() }
         }
     }
 
@@ -166,6 +183,11 @@ final class SystemItemBridge {
         guard !isBridging else { return }
         if SystemUI.isPanelOpen() { Self.postEscape(); return }
         isBridging = true
+        guard let prepare else { pressAfterLift(identifier, fallback: fallback); return }
+        prepare { [weak self] in self?.pressAfterLift(identifier, fallback: fallback) }
+    }
+
+    private func pressAfterLift(_ identifier: String, fallback: @escaping () -> Void) {
         lift?()
         let started = Date()
         func attempt() {
@@ -212,6 +234,61 @@ enum SystemUI {
         let app = AXUIElementCreateApplication(agent.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.5)
         return walk(app, depth: 4) { string($0, kAXIdentifierAttribute) == identifier }
+    }
+
+    /// Значки приложений в строке меню экрана: pid владельца и рамка (координаты AX).
+    /// Рамка — у «ячейки» MenuBarAgent (ей можно верить, в отличие от рамок, которые
+    /// сообщает само приложение), владелец — у вложенного элемента: он принадлежит
+    /// процессу приложения, а `AXUIElementGetPid` к приложению не обращается.
+    static func appItemSlots(on screen: NSScreen) -> [(pid: pid_t, frame: CGRect)] {
+        guard let agent = NSRunningApplication
+            .runningApplications(withBundleIdentifier: agentBundleID).first else { return [] }
+        let app = AXUIElementCreateApplication(agent.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        let top = (NSScreen.screens.first?.frame.maxY ?? 0) - screen.frame.maxY
+        let bar = CGRect(x: screen.frame.minX, y: top, width: screen.frame.width,
+                         height: MenuBarCurtain.menuBarHeight(screen))
+        var result: [(pid_t, CGRect)] = []
+        var seen: Set<String> = []
+        // У MenuBarAgent на один экран бывает несколько одинаковых окон строки меню (по
+        // одному на рабочий стол) — один и тот же значок встречается в каждом.
+        for window in children(app) where string(window, kAXRoleAttribute) == kAXWindowRole {
+            for slot in children(window) {
+                guard let owner = children(slot).first else { continue }
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(owner, &pid) == .success, pid != agent.processIdentifier else { continue }
+                let rect = frame(slot)
+                guard !rect.isEmpty, bar.contains(CGPoint(x: rect.midX, y: rect.midY)),
+                      seen.insert("\(pid):\(Int(rect.minX.rounded())):\(Int(rect.width.rounded()))").inserted
+                else { continue }
+                result.append((pid, rect))
+            }
+        }
+        return result
+    }
+
+    /// Открыто ли у приложения меню / поповер / панель (окна выше обычного уровня).
+    static func hasOpenUI(of pids: Set<pid_t>) -> Bool {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                 kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.contains { window in
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { return false }
+            return (window[kCGWindowLayer as String] as? Int ?? 0) > 0
+        }
+    }
+
+    /// Синтетический клик (помечен — мост его пропускает); курсор потом возвращаем на место.
+    static func click(at point: CGPoint) {
+        let original = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .hidSystemState)
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
+            event?.setIntegerValueField(.eventSourceUserData, value: SystemItemBridge.replayMarker)
+            event?.post(tap: .cghidEventTap)
+        }
+        if let original {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { CGWarpMouseCursorPosition(original) }
+        }
     }
 
     /// Рамки системных значков на всех экранах (координаты AX): `dead` — глухие под
